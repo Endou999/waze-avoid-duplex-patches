@@ -8,6 +8,7 @@ import app.morphe.patcher.patch.booleanOption
 import app.morphe.patcher.patch.bytecodePatch
 import app.morphe.patcher.patch.stringOption
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 
 private const val DEFAULT_ZONES =
     "Duplex A86 Sud:48.8022,2.1643,350,400;Duplex A86 Nord:48.8518,2.1523,350,400"
@@ -15,8 +16,10 @@ private const val DEFAULT_ZONES =
 private const val CONFIG_CLASS = "Lio/github/endou999/waze/extension/duplex/DuplexConfig;"
 private const val EXT_CLASS = "Lio/github/endou999/waze/extension/duplex/DuplexAvoidance;"
 private const val ROUTE_MANAGER = "Lcom/waze/navigate/ActiveNavigationRouteNativeManagerBase;"
+private const val ETA_MANAGER = "Lcom/waze/navigate/NavigationSessionEtaNativeManagerBase;"
 private const val DRIVE_MANAGER = "Lcom/waze/navigate/DriveToNativeManager;"
 private const val APP_CLASS = "Lcom/waze/mobile/WazeMobileApplication;"
+private const val ROUTE_MODEL_CLASS = "Lcom/waze/modules/routing/ax;"
 
 private val COMPATIBILITY_WAZE = Compatibility(
     name = "Waze",
@@ -150,6 +153,44 @@ val avoidDuplexPatch = bytecodePatch(
             )
         }
 
-        println("avoidDuplexPatch: hooks installed (zones=$zonesValue, showToast=$toastValue)")
+        // 5. Hook NavigationSessionEtaNativeManagerBase.onWaypointPositionChangedJNI([B) for accurate stop detection.
+        runCatching {
+            val etaDef = mutableClassDefBy(ETA_MANAGER)
+            etaDef.methods.singleOrNull {
+                it.name == "onWaypointPositionChangedJNI" && it.parameterTypes.singleOrNull() == "[B" && it.implementation != null
+            }?.addInstructions(
+                0,
+                "invoke-static/range {p1 .. p1}, $EXT_CLASS->onWaypointPosition([B)V",
+            )
+        }.onFailure {
+            println("avoidDuplexPatch: optional ETA waypoint hook skipped: ${it.message}")
+        }
+
+        // 6. Optional TripOverview route description decorator (com.waze.modules.routing.ax.p() -> String).
+        runCatching {
+            val routeModel = mutableClassDefBy(ROUTE_MODEL_CLASS)
+            val getDesc = routeModel.methods.singleOrNull {
+                it.name == "p" && it.parameterTypes.isEmpty() && it.returnType == "Ljava/lang/String;" && it.implementation != null
+            }
+            if (getDesc != null) {
+                val insns = getDesc.implementation!!.instructions.toList()
+                val returns = insns.indices.filter { insns[it].opcode == Opcode.RETURN_OBJECT }
+                for (idx in returns.reversed()) {
+                    val reg = (insns[idx] as OneRegisterInstruction).registerA
+                    getDesc.addInstructions(
+                        idx,
+                        """
+                            invoke-static/range {v$reg .. v$reg}, $EXT_CLASS->decorateRouteDescription(Ljava/lang/String;)Ljava/lang/String;
+                            move-result-object v$reg
+                        """.trimIndent(),
+                    )
+                }
+                println("avoidDuplexPatch: TripOverview description badge hook installed")
+            }
+        }.onFailure {
+            println("avoidDuplexPatch: optional TripOverview hook skipped: ${it.message}")
+        }
+
+        println("avoidDuplexPatch: v1.1.0 hooks installed (zones=$zonesValue, showToast=$toastValue)")
     }
 }

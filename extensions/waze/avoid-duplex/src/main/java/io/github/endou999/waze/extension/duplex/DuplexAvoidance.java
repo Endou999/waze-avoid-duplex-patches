@@ -35,12 +35,14 @@ public final class DuplexAvoidance {
     private static final String PROTO_GEOMETRY = "com.waze.jni.protos.navigate.PolylineGeometry";
     private static final String PROTO_NAV_ROUTE = "com.waze.jni.protos.navigate.NavigationRoute";
     private static final String PROTO_TOLL_INFO = "com.waze.jni.protos.navigate.TollPriceInformation";
+    private static final String PROTO_WAYPOINT_POS = "com.waze.jni.protos.navigate.WaypointPosition";
 
     private static final double METERS_PER_DEG_LAT = 111320.0;
     private static final double LOCAL_SLICE_METERS = 4000.0;
     private static final long INJECT_COOLDOWN_MS = 30_000L;
     private static final int MAX_INJECTS_PER_DEST = 2;
 
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "waze-avoid-duplex");
         t.setDaemon(true);
@@ -63,13 +65,17 @@ public final class DuplexAvoidance {
     private static volatile Method mPosGetLon;
 
     private static volatile Method mRouteParse;
-    private static volatile Method mRouteWaypointsCount;
+    private static volatile Method mRouteGetVia;
 
     private static volatile Method mTollParse;
     private static volatile Method mTollRoadName;
 
-    private static volatile int activeWaypointsCount = 0;
+    private static volatile Method mWpParse;
+    private static volatile Method mWpHasPos;
+
+    private static volatile boolean hasActiveStop = false;
     private static volatile String lastTollName = "";
+    private static volatile String lastRouteVia = "";
 
     private static final Object STATE_LOCK = new Object();
     private static long lastInjectMs = 0L;
@@ -96,12 +102,12 @@ public final class DuplexAvoidance {
     }
 
     private static final class Hit {
-        final Zone zone;
+        final String label;
         final int startIdx;
         final int endIdx;
 
-        Hit(Zone zone, int startIdx, int endIdx) {
-            this.zone = zone;
+        Hit(String label, int startIdx, int endIdx) {
+            this.label = label;
             this.startIdx = startIdx;
             this.endIdx = endIdx;
         }
@@ -114,7 +120,7 @@ public final class DuplexAvoidance {
                 appContext = ctx.getApplicationContext();
             }
             zones = parseZones(DuplexConfig.zonesConfig());
-            Log.i(TAG, "Initialized with " + zones.size() + " banned zone(s), enabled=" + DuplexConfig.enabled());
+            Log.i(TAG, "Initialized v1.1.0 with " + zones.size() + " banned zone(s), enabled=" + DuplexConfig.enabled());
         } catch (Throwable t) {
             Log.w(TAG, "init failed", t);
         }
@@ -146,12 +152,26 @@ public final class DuplexAvoidance {
         }
     }
 
+    /** Hook: routing.ax.p() — adds a visual indicator on TripOverview cards passing via Duplex. */
+    public static String decorateRouteDescription(String desc) {
+        try {
+            if (!DuplexConfig.enabled() || desc == null) return desc;
+            if (desc.toLowerCase(Locale.ROOT).contains("duplex") && !desc.contains("Contournement")) {
+                return desc + " · ⚡ Contournement auto au départ";
+            }
+            return desc;
+        } catch (Throwable t) {
+            return desc;
+        }
+    }
+
     /** Hook: ActiveNavigationRouteNativeManagerBase.onRoutingDestinationClearJNI / onRoutingIdClearedJNI */
     public static void onRouteCleared() {
         try {
             ROUTE_GENERATION.incrementAndGet();
-            activeWaypointsCount = 0;
+            hasActiveStop = false;
             lastTollName = "";
+            lastRouteVia = "";
             synchronized (STATE_LOCK) {
                 lastDestKey = "";
                 destInjectCount = 0;
@@ -161,25 +181,47 @@ public final class DuplexAvoidance {
         }
     }
 
+    /** Hook: NavigationSessionEtaNativeManagerBase.onWaypointPositionChangedJNI([B) */
+    public static void onWaypointPosition(byte[] bytes) {
+        try {
+            if (bytes == null || bytes.length == 0) {
+                hasActiveStop = false;
+                return;
+            }
+            Method parse = mWpParse;
+            Method hasPos = mWpHasPos;
+            if (parse == null || hasPos == null) {
+                Class<?> cls = Class.forName(PROTO_WAYPOINT_POS);
+                parse = cls.getMethod("parseFrom", byte[].class);
+                hasPos = cls.getMethod("hasPosition");
+                mWpParse = parse;
+                mWpHasPos = hasPos;
+            }
+            Object wpMsg = parse.invoke(null, (Object) bytes);
+            boolean active = wpMsg != null && Boolean.TRUE.equals(hasPos.invoke(wpMsg));
+            hasActiveStop = active;
+        } catch (Throwable t) {
+            Log.w(TAG, "onWaypointPosition failed", t);
+        }
+    }
+
     /** Hook: ActiveNavigationRouteNativeManagerBase.onNavigationRouteChangedJNI([B) */
     public static void onNavigationRoute(byte[] bytes) {
         try {
             if (bytes == null || bytes.length == 0) return;
             Method parse = mRouteParse;
-            Method count = mRouteWaypointsCount;
-            if (parse == null || count == null) {
+            Method getVia = mRouteGetVia;
+            if (parse == null || getVia == null) {
                 Class<?> cls = Class.forName(PROTO_NAV_ROUTE);
                 parse = cls.getMethod("parseFrom", byte[].class);
-                count = cls.getMethod("getWaypointsCount");
+                getVia = cls.getMethod("getVia");
                 mRouteParse = parse;
-                mRouteWaypointsCount = count;
+                mRouteGetVia = getVia;
             }
             Object routeMsg = parse.invoke(null, (Object) bytes);
             if (routeMsg != null) {
-                Object val = count.invoke(routeMsg);
-                if (val instanceof Number) {
-                    activeWaypointsCount = ((Number) val).intValue();
-                }
+                Object via = getVia.invoke(routeMsg);
+                lastRouteVia = via == null ? "" : String.valueOf(via).trim();
             }
         } catch (Throwable t) {
             Log.w(TAG, "onNavigationRoute failed", t);
@@ -252,10 +294,17 @@ public final class DuplexAvoidance {
             }
 
             Hit hit = detectHit(lat, lon, currentZones);
-            if (hit == null) return;
+            if (hit == null) {
+                String meta = (lastTollName + " " + lastRouteVia).toLowerCase(Locale.ROOT);
+                if (meta.contains("duplex")) {
+                    hit = new Hit("Duplex A86", 0, n - 1);
+                } else {
+                    return;
+                }
+            }
 
-            if (activeWaypointsCount > 0) {
-                Log.i(TAG, "Hit " + hit.zone.name + " but skipped: waypoint already active (" + activeWaypointsCount + ")");
+            if (hasActiveStop) {
+                Log.i(TAG, "Hit " + hit.label + " skipped: stop already active");
                 return;
             }
 
@@ -263,11 +312,11 @@ public final class DuplexAvoidance {
             String destKey = currentDestinationKey();
             synchronized (STATE_LOCK) {
                 if (now - lastInjectMs < INJECT_COOLDOWN_MS) {
-                    Log.i(TAG, "Hit " + hit.zone.name + " skipped: cooldown");
+                    Log.i(TAG, "Hit " + hit.label + " skipped: cooldown");
                     return;
                 }
                 if (!destKey.isEmpty() && destKey.equals(lastDestKey) && destInjectCount >= MAX_INJECTS_PER_DEST) {
-                    Log.i(TAG, "Hit " + hit.zone.name + " skipped: max retries reached for " + destKey);
+                    Log.i(TAG, "Hit " + hit.label + " skipped: max retries reached for " + destKey);
                     return;
                 }
             }
@@ -275,17 +324,21 @@ public final class DuplexAvoidance {
             if (!IN_FLIGHT.compareAndSet(false, true)) return;
             final int genSnapshot = ROUTE_GENERATION.get();
             final double[] slice = computeSlice(lat, lon, hit.startIdx, hit.endIdx);
-            final String zoneLabel = hit.zone.name;
+            final String zoneLabel = hit.label;
             final List<Zone> zonesSnapshot = currentZones;
             final String destKeySnapshot = destKey;
 
             WORKER.execute(() -> {
+                boolean handedToMain = false;
                 try {
-                    handleBypass(genSnapshot, slice[0], slice[1], slice[2], slice[3], zoneLabel, zonesSnapshot, destKeySnapshot);
+                    handedToMain = handleBypassWorker(genSnapshot, slice[0], slice[1], slice[2], slice[3],
+                            zoneLabel, zonesSnapshot, destKeySnapshot);
                 } catch (Throwable t) {
                     Log.w(TAG, "bypass worker failed", t);
                 } finally {
-                    IN_FLIGHT.set(false);
+                    if (!handedToMain) {
+                        IN_FLIGHT.set(false);
+                    }
                 }
             });
         } catch (Throwable t) {
@@ -293,26 +346,45 @@ public final class DuplexAvoidance {
         }
     }
 
-    private static void handleBypass(int genSnapshot, double entryLat, double entryLon,
-                                     double exitLat, double exitLon, String zoneLabel,
-                                     List<Zone> zonesSnapshot, String destKey) {
+    private static boolean handleBypassWorker(int genSnapshot, double entryLat, double entryLon,
+                                              double exitLat, double exitLon, String zoneLabel,
+                                              List<Zone> zonesSnapshot, String destKey) {
         double[] wp = fetchBRouterBypassWaypoint(entryLat, entryLon, exitLat, exitLon, zonesSnapshot);
+        String source = "BRouter";
         if (wp == null || isTooCloseToAnyZone(wp[0], wp[1], zonesSnapshot, 600.0)) {
             double midLon = (entryLon + exitLon) * 0.5;
             if (midLon < 2.185) {
-                wp = new double[]{48.8215, 2.1265}; // D186 Le Chesnay - Rocquencourt (Ouest)
+                wp = new double[]{48.8218, 2.1268}; // D186 Rue de Versailles, Le Chesnay-Rocquencourt (Ouest / A13)
+                source = "D186";
             } else {
-                wp = new double[]{48.8235, 2.2145}; // N118 Sevres / Meudon (Est)
+                wp = new double[]{48.8239, 2.2165}; // D910 / N118 Avenue Leon Journault, Sevres (Est)
+                source = "N118";
             }
-            Log.i(TAG, "Using offline fallback bypass waypoint for " + zoneLabel);
+            Log.i(TAG, "Using offline fallback bypass waypoint (" + source + ") for " + zoneLabel);
         }
 
+        final double targetLat = wp[0];
+        final double targetLon = wp[1];
+        final String wpSource = source;
+
+        boolean posted = MAIN_HANDLER.post(() -> {
+            try {
+                injectOnMainThread(genSnapshot, targetLat, targetLon, zoneLabel, wpSource, destKey);
+            } finally {
+                IN_FLIGHT.set(false);
+            }
+        });
+        return posted;
+    }
+
+    private static void injectOnMainThread(int genSnapshot, double targetLat, double targetLon,
+                                           String zoneLabel, String source, String destKey) {
         if (ROUTE_GENERATION.get() != genSnapshot) {
-            Log.i(TAG, "Route changed during BRouter lookup, aborting injection");
+            Log.i(TAG, "Route changed during bypass lookup, aborting injection");
             return;
         }
-        if (activeWaypointsCount > 0) {
-            Log.i(TAG, "Waypoint appeared during BRouter lookup, aborting injection");
+        if (hasActiveStop) {
+            Log.i(TAG, "Active stop appeared during bypass lookup, aborting injection");
             return;
         }
 
@@ -320,11 +392,14 @@ public final class DuplexAvoidance {
         Method m = navMethod;
         if (mgr == null || m == null) {
             Log.w(TAG, "DriveToNativeManager not ready, cannot inject waypoint");
+            if (DuplexConfig.showToast()) {
+                showToastNow("AvoidDuplex: DriveManager non prêt");
+            }
             return;
         }
 
-        int lonE6 = (int) Math.round(wp[1] * 1e6);
-        int latE6 = (int) Math.round(wp[0] * 1e6);
+        int lonE6 = (int) Math.round(targetLon * 1e6);
+        int latE6 = (int) Math.round(targetLat * 1e6);
         String title = "Contournement " + zoneLabel;
         try {
             // z=true (skip confirmation popup), z2=true (asWaypoint: keeps destination & avoidTolls=false), z3=false (no recents)
@@ -338,10 +413,10 @@ public final class DuplexAvoidance {
                     destInjectCount = 1;
                 }
             }
-            Log.i(TAG, String.format(Locale.ROOT, "Injected silent waypoint '%s' (%.5f, %.5f) toll='%s'",
-                    title, wp[0], wp[1], lastTollName));
+            Log.i(TAG, String.format(Locale.ROOT, "Injected silent waypoint '%s' (%s: %.5f, %.5f) toll='%s' via='%s'",
+                    title, source, targetLat, targetLon, lastTollName, lastRouteVia));
             if (DuplexConfig.showToast()) {
-                showToast("Contournement " + zoneLabel + " activé");
+                showToastNow("Contournement " + zoneLabel + " activé (" + source + ")");
             }
         } catch (Throwable t) {
             Log.w(TAG, "Failed to invoke DriveToNativeManager.p", t);
@@ -368,9 +443,9 @@ public final class DuplexAvoidance {
 
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(4000);
-            conn.setReadTimeout(6000);
-            conn.setRequestProperty("User-Agent", "WazeAvoidDuplex/1.0");
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(3500);
+            conn.setRequestProperty("User-Agent", "WazeAvoidDuplex/1.1");
             int code = conn.getResponseCode();
             if (code != 200) {
                 Log.w(TAG, "BRouter HTTP " + code);
@@ -450,7 +525,7 @@ public final class DuplexAvoidance {
                 }
             }
         }
-        return firstZone == null ? null : new Hit(firstZone, startIdx, endIdx);
+        return firstZone == null ? null : new Hit(firstZone.name, startIdx, endIdx);
     }
 
     private static double[] computeSlice(double[] lat, double[] lon, int startIdx, int endIdx) {
@@ -532,15 +607,13 @@ public final class DuplexAvoidance {
         }
     }
 
-    private static void showToast(String msg) {
+    private static void showToastNow(String msg) {
         Context ctx = appContext;
         if (ctx == null) return;
-        new Handler(Looper.getMainLooper()).post(() -> {
-            try {
-                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show();
-            } catch (Throwable ignored) {
-            }
-        });
+        try {
+            Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show();
+        } catch (Throwable ignored) {
+        }
     }
 
     private static boolean validCoords(double lat, double lon) {
