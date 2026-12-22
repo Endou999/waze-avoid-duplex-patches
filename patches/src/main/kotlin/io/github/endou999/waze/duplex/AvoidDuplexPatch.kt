@@ -20,6 +20,7 @@ private const val ETA_MANAGER = "Lcom/waze/navigate/NavigationSessionEtaNativeMa
 private const val DRIVE_MANAGER = "Lcom/waze/navigate/DriveToNativeManager;"
 private const val APP_CLASS = "Lcom/waze/mobile/WazeMobileApplication;"
 private const val ROUTE_MODEL_CLASS = "Lcom/waze/modules/routing/ax;"
+private const val ROUTING_RESPONSE_CLASS = "Lcom/waze/modules/routing/ef;"
 
 private val COMPATIBILITY_WAZE = Compatibility(
     name = "Waze",
@@ -191,6 +192,30 @@ val avoidDuplexPatch = bytecodePatch(
             println("avoidDuplexPatch: optional TripOverview hook skipped: ${it.message}")
         }
 
-        println("avoidDuplexPatch: v1.1.0 hooks installed (zones=$zonesValue, showToast=$toastValue)")
+        // 7. Optional RoutingResponse post-sort (runs right before return-void, AFTER Forsigh's comparator at index 0).
+        runCatching {
+            val responseDef = mutableClassDefBy(ROUTING_RESPONSE_CLASS)
+            val ctor = responseDef.methods.singleOrNull {
+                it.name == "<init>" &&
+                    it.implementation != null &&
+                    it.parameterTypes.size >= 2 &&
+                    it.parameterTypes[1] == "Ljava/util/List;"
+            }
+            if (ctor != null) {
+                val insns = ctor.implementation!!.instructions.toList()
+                val returns = insns.indices.filter { insns[it].opcode == Opcode.RETURN_VOID }
+                for (idx in returns.reversed()) {
+                    ctor.addInstructions(
+                        idx,
+                        "invoke-static/range {p0 .. p0}, $EXT_CLASS->onRoutingResponseBuilt(Ljava/lang/Object;)V",
+                    )
+                }
+                println("avoidDuplexPatch: RoutingResponse post-sort hook installed")
+            }
+        }.onFailure {
+            println("avoidDuplexPatch: optional RoutingResponse hook skipped: ${it.message}")
+        }
+
+        println("avoidDuplexPatch: v1.2.0 hooks installed (zones=$zonesValue, showToast=$toastValue)")
     }
 }

@@ -12,6 +12,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -113,6 +114,22 @@ public final class DuplexAvoidance {
         }
     }
 
+    private static final class RouteSummary {
+        final String via;
+        final long seconds;
+        final double toll;
+        final boolean hasToll;
+        final boolean isDuplex;
+
+        RouteSummary(String via, long seconds, double toll, boolean hasToll, boolean isDuplex) {
+            this.via = via;
+            this.seconds = seconds;
+            this.toll = toll;
+            this.hasToll = hasToll;
+            this.isDuplex = isDuplex;
+        }
+    }
+
     /** Hook: WazeMobileApplication.onCreate(Context) */
     public static void init(Context ctx) {
         try {
@@ -120,7 +137,7 @@ public final class DuplexAvoidance {
                 appContext = ctx.getApplicationContext();
             }
             zones = parseZones(DuplexConfig.zonesConfig());
-            Log.i(TAG, "Initialized v1.1.0 with " + zones.size() + " banned zone(s), enabled=" + DuplexConfig.enabled());
+            Log.i(TAG, "Initialized v1.2.0 with " + zones.size() + " banned zone(s), enabled=" + DuplexConfig.enabled());
         } catch (Throwable t) {
             Log.w(TAG, "init failed", t);
         }
@@ -163,6 +180,239 @@ public final class DuplexAvoidance {
         } catch (Throwable t) {
             return desc;
         }
+    }
+
+    /**
+     * Hook: RoutingResponse.<init> right before return-void (runs AFTER Forsigh's comparator at index 0).
+     * If route #1 uses the Duplex A86, promotes the best qualifying non-Duplex alternative (preferring
+     * toll-preserving routes like A13; N12, never promoting slow free detours or pricier tolls like A14).
+     */
+    @SuppressWarnings("unchecked")
+    public static void onRoutingResponseBuilt(Object ef) {
+        try {
+            if (!DuplexConfig.enabled() || ef == null) return;
+            Field listField = findRoutesListField(ef.getClass());
+            if (listField == null) return;
+            listField.setAccessible(true);
+            Object rawList = listField.get(ef);
+            if (!(rawList instanceof List)) return;
+            List<?> routes = (List<?>) rawList;
+            int count = routes.size();
+            if (count < 2) return;
+
+            List<Zone> currentZones = zones;
+            List<RouteSummary> summaries = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                summaries.add(summarizeRoute(routes.get(i), currentZones));
+            }
+
+            RouteSummary first = summaries.get(0);
+            if (!first.isDuplex) return;
+
+            int bestIdx = -1;
+            RouteSummary best = null;
+            for (int i = 1; i < count; i++) {
+                RouteSummary cand = summaries.get(i);
+                if (cand.isDuplex) continue;
+
+                if (first.seconds > 0 && cand.seconds > 0) {
+                    if (cand.hasToll) {
+                        if (cand.seconds > first.seconds + 600L) continue;
+                        if (cand.toll > 0.0 && first.toll > 0.0 && cand.toll > first.toll + 1.0) continue;
+                    } else if (first.hasToll) {
+                        if (cand.seconds > first.seconds + 180L) continue;
+                    }
+                }
+
+                if (best == null || isBetterCandidate(cand, best)) {
+                    best = cand;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx == -1) {
+                Log.i(TAG, "No qualifying non-Duplex alternative to promote; keeping order for start bypass");
+                return;
+            }
+
+            List<Object> reordered = new ArrayList<>(count);
+            reordered.add(routes.get(bestIdx));
+            for (int i = 0; i < count; i++) {
+                if (i != bestIdx && !summaries.get(i).isDuplex) {
+                    reordered.add(routes.get(i));
+                }
+            }
+            for (int i = 0; i < count; i++) {
+                if (i != bestIdx && summaries.get(i).isDuplex) {
+                    reordered.add(routes.get(i));
+                }
+            }
+
+            listField.set(ef, reordered);
+            Log.i(TAG, String.format(Locale.ROOT,
+                    "Promoted non-Duplex route '%s' (%ds, toll=%.2f) to #1",
+                    best.via, best.seconds, best.toll));
+        } catch (Throwable t) {
+            Log.w(TAG, "onRoutingResponseBuilt failed", t);
+        }
+    }
+
+    private static boolean isBetterCandidate(RouteSummary cand, RouteSummary best) {
+        if (cand.hasToll != best.hasToll) {
+            if (cand.hasToll) {
+                return !(best.seconds > 0 && cand.seconds > 0 && best.seconds + 180L < cand.seconds);
+            } else {
+                return cand.seconds > 0 && best.seconds > 0 && cand.seconds + 180L < best.seconds;
+            }
+        }
+        if (cand.seconds > 0 && best.seconds > 0) {
+            return cand.seconds < best.seconds;
+        }
+        return false;
+    }
+
+    private static Field findRoutesListField(Class<?> cls) {
+        try {
+            Field b = cls.getDeclaredField("b");
+            if (List.class.isAssignableFrom(b.getType())) return b;
+        } catch (NoSuchFieldException ignored) {
+        }
+        for (Field f : cls.getDeclaredFields()) {
+            if (List.class.isAssignableFrom(f.getType())) return f;
+        }
+        return null;
+    }
+
+    private static RouteSummary summarizeRoute(Object rx, List<Zone> currentZones) {
+        String via = "";
+        long seconds = 0L;
+        double toll = -1.0;
+        boolean hasToll = false;
+        boolean isDuplex = false;
+
+        try {
+            Object rxVia = invokeNoArg(rx, "p");
+            if (rxVia != null) via = String.valueOf(rxVia).trim();
+
+            Object ss = invokeNoArg(rx, "B");
+            if (ss != null) {
+                if (via.isEmpty()) {
+                    Object desc = invokeNoArg(ss, "getAltDescription");
+                    if (desc != null) via = String.valueOf(desc).trim();
+                } else {
+                    Object desc = invokeNoArg(ss, "getAltDescription");
+                    if (desc != null && String.valueOf(desc).toLowerCase(Locale.ROOT).contains("duplex")) {
+                        isDuplex = true;
+                    }
+                }
+
+                long ssSec = asLong(invokeNoArg(ss, "getTotalSeconds"), 0L);
+                if (ssSec > 0L) seconds = ssSec;
+
+                if (Boolean.TRUE.equals(invokeNoArg(ss, "hasTollPriceInfo"))) {
+                    Object info = invokeNoArg(ss, "getTollPriceInfo");
+                    if (info != null && Boolean.TRUE.equals(invokeNoArg(info, "hasTollPrice"))) {
+                        Object p = invokeNoArg(info, "getTollPrice");
+                        if (p instanceof Number) toll = ((Number) p).doubleValue();
+                    }
+                }
+                if (toll < 0.0 && Boolean.TRUE.equals(invokeNoArg(ss, "hasTollPrice"))) {
+                    Object p = invokeNoArg(ss, "getTollPrice");
+                    if (p instanceof Number) toll = ((Number) p).doubleValue();
+                }
+                if (toll > 0.0) hasToll = true;
+
+                Object attrs = invokeNoArg(ss, "getRouteAttrList");
+                if (attrs instanceof List) {
+                    for (Object attr : (List<?>) attrs) {
+                        if (attr != null && String.valueOf(attr).toUpperCase(Locale.ROOT).contains("TOLL")) {
+                            hasToll = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!isDuplex && currentZones != null && !currentZones.isEmpty()) {
+                    Object pts = invokeNoArg(ss, "getRoutePointList");
+                    if (pts instanceof List && ((List<?>) pts).size() >= 2) {
+                        isDuplex = routePointsHitZones((List<?>) pts, currentZones);
+                    }
+                }
+            }
+
+            if (seconds <= 0L) {
+                seconds = durationSeconds(asLong(invokeNoArg(rx, "b"), 0L));
+            }
+            if (!isDuplex && via.toLowerCase(Locale.ROOT).contains("duplex")) {
+                isDuplex = true;
+            }
+            if (!isDuplex && currentZones != null && !currentZones.isEmpty()) {
+                Object rxPts = invokeNoArg(rx, "u");
+                if (rxPts instanceof List && ((List<?>) rxPts).size() >= 2) {
+                    isDuplex = routePointsHitZones((List<?>) rxPts, currentZones);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new RouteSummary(via, seconds, toll, hasToll, isDuplex);
+    }
+
+    private static boolean routePointsHitZones(List<?> pts, List<Zone> currentZones) {
+        int n = pts.size();
+        Object sample = pts.get(0);
+        if (sample == null) return false;
+        Method gLat = findFirstMethod(sample.getClass(), "getLatitude", "getY", "getLat");
+        Method gLon = findFirstMethod(sample.getClass(), "getLongitude", "getX", "getLon");
+        if (gLat == null || gLon == null) return false;
+        try {
+            double[] lat = new double[n];
+            double[] lon = new double[n];
+            for (int i = 0; i < n; i++) {
+                Object p = pts.get(i);
+                if (p == null) return false;
+                double la = ((Number) gLat.invoke(p)).doubleValue();
+                double lo = ((Number) gLon.invoke(p)).doubleValue();
+                if (Math.abs(la) > 90.0 || Math.abs(lo) > 180.0) {
+                    la /= 1e6;
+                    lo /= 1e6;
+                }
+                if (!validCoords(la, lo)) return false;
+                lat[i] = la;
+                lon[i] = lo;
+            }
+            return detectHit(lat, lon, currentZones) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Method findFirstMethod(Class<?> cls, String... names) {
+        for (String name : names) {
+            try {
+                return cls.getMethod(name);
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Object invokeNoArg(Object target, String name) {
+        if (target == null) return null;
+        try {
+            return target.getClass().getMethod(name).invoke(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static long asLong(Object val, long fallback) {
+        return val instanceof Number ? ((Number) val).longValue() : fallback;
+    }
+
+    private static long durationSeconds(long raw) {
+        if (raw <= 0L) return 0L;
+        long v = raw >> 1;
+        return (raw & 1L) == 0L ? v / 1_000_000_000L : v / 1_000L;
     }
 
     /** Hook: ActiveNavigationRouteNativeManagerBase.onRoutingDestinationClearJNI / onRoutingIdClearedJNI */
