@@ -1,0 +1,577 @@
+package io.github.endou999.waze.extension.duplex;
+
+import android.content.Context;
+import android.location.Location;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Detects any active Waze route passing through configured banned toll tunnels (default: Duplex
+ * A86 Sud & Nord) and silently injects a bypass waypoint computed via BRouter while keeping
+ * avoidTolls = false so all other toll highways (A10, A11, A13, A14, A6...) remain enabled.
+ */
+public final class DuplexAvoidance {
+    private static final String TAG = "WazeAvoidDuplex";
+    private static final String PROTO_GEOMETRY = "com.waze.jni.protos.navigate.PolylineGeometry";
+    private static final String PROTO_NAV_ROUTE = "com.waze.jni.protos.navigate.NavigationRoute";
+    private static final String PROTO_TOLL_INFO = "com.waze.jni.protos.navigate.TollPriceInformation";
+
+    private static final double METERS_PER_DEG_LAT = 111320.0;
+    private static final double LOCAL_SLICE_METERS = 4000.0;
+    private static final long INJECT_COOLDOWN_MS = 30_000L;
+    private static final int MAX_INJECTS_PER_DEST = 2;
+
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "waze-avoid-duplex");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final AtomicBoolean IN_FLIGHT = new AtomicBoolean(false);
+    private static final AtomicInteger ROUTE_GENERATION = new AtomicInteger(0);
+
+    private static volatile Context appContext;
+    private static volatile List<Zone> zones = parseZones(DuplexConfig.zonesConfig());
+
+    private static volatile Object driveToManager;
+    private static volatile Method navMethod;
+    private static volatile Method destMethod;
+
+    private static volatile Method mGeoParse;
+    private static volatile Method mGeoGetList;
+    private static volatile Method mPosGetLat;
+    private static volatile Method mPosGetLon;
+
+    private static volatile Method mRouteParse;
+    private static volatile Method mRouteWaypointsCount;
+
+    private static volatile Method mTollParse;
+    private static volatile Method mTollRoadName;
+
+    private static volatile int activeWaypointsCount = 0;
+    private static volatile String lastTollName = "";
+
+    private static final Object STATE_LOCK = new Object();
+    private static long lastInjectMs = 0L;
+    private static String lastDestKey = "";
+    private static int destInjectCount = 0;
+
+    private DuplexAvoidance() {
+    }
+
+    private static final class Zone {
+        final String name;
+        final double lat;
+        final double lon;
+        final double detectRadiusM;
+        final double nogoRadiusM;
+
+        Zone(String name, double lat, double lon, double detectRadiusM, double nogoRadiusM) {
+            this.name = name;
+            this.lat = lat;
+            this.lon = lon;
+            this.detectRadiusM = detectRadiusM;
+            this.nogoRadiusM = nogoRadiusM;
+        }
+    }
+
+    private static final class Hit {
+        final Zone zone;
+        final int startIdx;
+        final int endIdx;
+
+        Hit(Zone zone, int startIdx, int endIdx) {
+            this.zone = zone;
+            this.startIdx = startIdx;
+            this.endIdx = endIdx;
+        }
+    }
+
+    /** Hook: WazeMobileApplication.onCreate(Context) */
+    public static void init(Context ctx) {
+        try {
+            if (ctx != null) {
+                appContext = ctx.getApplicationContext();
+            }
+            zones = parseZones(DuplexConfig.zonesConfig());
+            Log.i(TAG, "Initialized with " + zones.size() + " banned zone(s), enabled=" + DuplexConfig.enabled());
+        } catch (Throwable t) {
+            Log.w(TAG, "init failed", t);
+        }
+    }
+
+    /** Hook: DriveToNativeManager.<init> (called right before return-void). */
+    public static void registerDriveManager(Object mgr) {
+        try {
+            if (mgr == null) return;
+            driveToManager = mgr;
+            Method foundNav = null;
+            Method foundDest = null;
+            for (Method m : mgr.getClass().getMethods()) {
+                Class<?>[] pt = m.getParameterTypes();
+                if ("p".equals(m.getName()) && pt.length == 15
+                        && pt[0] == int.class && pt[1] == int.class
+                        && pt[12] == boolean.class && pt[13] == boolean.class && pt[14] == boolean.class) {
+                    foundNav = m;
+                } else if ("a".equals(m.getName()) && pt.length == 0
+                        && m.getReturnType().getName().endsWith("AddressItem")) {
+                    foundDest = m;
+                }
+            }
+            navMethod = foundNav;
+            destMethod = foundDest;
+            Log.i(TAG, "DriveToNativeManager registered (nav=" + (foundNav != null) + ", dest=" + (foundDest != null) + ")");
+        } catch (Throwable t) {
+            Log.w(TAG, "registerDriveManager failed", t);
+        }
+    }
+
+    /** Hook: ActiveNavigationRouteNativeManagerBase.onRoutingDestinationClearJNI / onRoutingIdClearedJNI */
+    public static void onRouteCleared() {
+        try {
+            ROUTE_GENERATION.incrementAndGet();
+            activeWaypointsCount = 0;
+            lastTollName = "";
+            synchronized (STATE_LOCK) {
+                lastDestKey = "";
+                destInjectCount = 0;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "onRouteCleared failed", t);
+        }
+    }
+
+    /** Hook: ActiveNavigationRouteNativeManagerBase.onNavigationRouteChangedJNI([B) */
+    public static void onNavigationRoute(byte[] bytes) {
+        try {
+            if (bytes == null || bytes.length == 0) return;
+            Method parse = mRouteParse;
+            Method count = mRouteWaypointsCount;
+            if (parse == null || count == null) {
+                Class<?> cls = Class.forName(PROTO_NAV_ROUTE);
+                parse = cls.getMethod("parseFrom", byte[].class);
+                count = cls.getMethod("getWaypointsCount");
+                mRouteParse = parse;
+                mRouteWaypointsCount = count;
+            }
+            Object routeMsg = parse.invoke(null, (Object) bytes);
+            if (routeMsg != null) {
+                Object val = count.invoke(routeMsg);
+                if (val instanceof Number) {
+                    activeWaypointsCount = ((Number) val).intValue();
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "onNavigationRoute failed", t);
+        }
+    }
+
+    /** Hook: ActiveNavigationRouteNativeManagerBase.onTollInfoUpdateJNI(String, [B) */
+    public static void onTollInfo(byte[] bytes) {
+        try {
+            if (bytes == null || bytes.length == 0) return;
+            Method parse = mTollParse;
+            Method road = mTollRoadName;
+            if (parse == null || road == null) {
+                Class<?> cls = Class.forName(PROTO_TOLL_INFO);
+                parse = cls.getMethod("parseFrom", byte[].class);
+                road = cls.getMethod("getTollRoadName");
+                mTollParse = parse;
+                mTollRoadName = road;
+            }
+            Object info = parse.invoke(null, (Object) bytes);
+            if (info != null) {
+                Object name = road.invoke(info);
+                lastTollName = name == null ? "" : String.valueOf(name).trim();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "onTollInfo failed", t);
+        }
+    }
+
+    /** Hook: ActiveNavigationRouteNativeManagerBase.onRouteGeometryUpdatedJNI([B) */
+    public static void onRouteGeometry(byte[] bytes) {
+        try {
+            if (!DuplexConfig.enabled() || bytes == null || bytes.length == 0) return;
+            List<Zone> currentZones = zones;
+            if (currentZones == null || currentZones.isEmpty()) return;
+
+            Method parse = mGeoParse;
+            Method getList = mGeoGetList;
+            if (parse == null || getList == null) {
+                Class<?> cls = Class.forName(PROTO_GEOMETRY);
+                parse = cls.getMethod("parseFrom", byte[].class);
+                getList = cls.getMethod("getPositionList");
+                mGeoParse = parse;
+                mGeoGetList = getList;
+            }
+            Object message = parse.invoke(null, (Object) bytes);
+            List<?> positions = (List<?>) getList.invoke(message);
+            int n = positions == null ? 0 : positions.size();
+            if (n < 2) return;
+
+            Method getLat = mPosGetLat;
+            Method getLon = mPosGetLon;
+            if (getLat == null || getLon == null) {
+                Class<?> posCls = positions.get(0).getClass();
+                getLat = posCls.getMethod("getLatitude");
+                getLon = posCls.getMethod("getLongitude");
+                mPosGetLat = getLat;
+                mPosGetLon = getLon;
+            }
+
+            double[] lat = new double[n];
+            double[] lon = new double[n];
+            for (int i = 0; i < n; i++) {
+                Object p = positions.get(i);
+                double la = ((Number) getLat.invoke(p)).doubleValue() / 1e6;
+                double lo = ((Number) getLon.invoke(p)).doubleValue() / 1e6;
+                if (!validCoords(la, lo)) return;
+                lat[i] = la;
+                lon[i] = lo;
+            }
+
+            Hit hit = detectHit(lat, lon, currentZones);
+            if (hit == null) return;
+
+            if (activeWaypointsCount > 0) {
+                Log.i(TAG, "Hit " + hit.zone.name + " but skipped: waypoint already active (" + activeWaypointsCount + ")");
+                return;
+            }
+
+            long now = System.currentTimeMillis();
+            String destKey = currentDestinationKey();
+            synchronized (STATE_LOCK) {
+                if (now - lastInjectMs < INJECT_COOLDOWN_MS) {
+                    Log.i(TAG, "Hit " + hit.zone.name + " skipped: cooldown");
+                    return;
+                }
+                if (!destKey.isEmpty() && destKey.equals(lastDestKey) && destInjectCount >= MAX_INJECTS_PER_DEST) {
+                    Log.i(TAG, "Hit " + hit.zone.name + " skipped: max retries reached for " + destKey);
+                    return;
+                }
+            }
+
+            if (!IN_FLIGHT.compareAndSet(false, true)) return;
+            final int genSnapshot = ROUTE_GENERATION.get();
+            final double[] slice = computeSlice(lat, lon, hit.startIdx, hit.endIdx);
+            final String zoneLabel = hit.zone.name;
+            final List<Zone> zonesSnapshot = currentZones;
+            final String destKeySnapshot = destKey;
+
+            WORKER.execute(() -> {
+                try {
+                    handleBypass(genSnapshot, slice[0], slice[1], slice[2], slice[3], zoneLabel, zonesSnapshot, destKeySnapshot);
+                } catch (Throwable t) {
+                    Log.w(TAG, "bypass worker failed", t);
+                } finally {
+                    IN_FLIGHT.set(false);
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "onRouteGeometry failed", t);
+        }
+    }
+
+    private static void handleBypass(int genSnapshot, double entryLat, double entryLon,
+                                     double exitLat, double exitLon, String zoneLabel,
+                                     List<Zone> zonesSnapshot, String destKey) {
+        double[] wp = fetchBRouterBypassWaypoint(entryLat, entryLon, exitLat, exitLon, zonesSnapshot);
+        if (wp == null || isTooCloseToAnyZone(wp[0], wp[1], zonesSnapshot, 600.0)) {
+            double midLon = (entryLon + exitLon) * 0.5;
+            if (midLon < 2.185) {
+                wp = new double[]{48.8215, 2.1265}; // D186 Le Chesnay - Rocquencourt (Ouest)
+            } else {
+                wp = new double[]{48.8235, 2.2145}; // N118 Sevres / Meudon (Est)
+            }
+            Log.i(TAG, "Using offline fallback bypass waypoint for " + zoneLabel);
+        }
+
+        if (ROUTE_GENERATION.get() != genSnapshot) {
+            Log.i(TAG, "Route changed during BRouter lookup, aborting injection");
+            return;
+        }
+        if (activeWaypointsCount > 0) {
+            Log.i(TAG, "Waypoint appeared during BRouter lookup, aborting injection");
+            return;
+        }
+
+        Object mgr = driveToManager;
+        Method m = navMethod;
+        if (mgr == null || m == null) {
+            Log.w(TAG, "DriveToNativeManager not ready, cannot inject waypoint");
+            return;
+        }
+
+        int lonE6 = (int) Math.round(wp[1] * 1e6);
+        int latE6 = (int) Math.round(wp[0] * 1e6);
+        String title = "Contournement " + zoneLabel;
+        try {
+            // z=true (skip confirmation popup), z2=true (asWaypoint: keeps destination & avoidTolls=false), z3=false (no recents)
+            m.invoke(mgr, lonE6, latE6, title, "", "", "", "", "", "", "", "", "", true, true, false);
+            synchronized (STATE_LOCK) {
+                lastInjectMs = System.currentTimeMillis();
+                if (!destKey.isEmpty() && destKey.equals(lastDestKey)) {
+                    destInjectCount++;
+                } else {
+                    lastDestKey = destKey;
+                    destInjectCount = 1;
+                }
+            }
+            Log.i(TAG, String.format(Locale.ROOT, "Injected silent waypoint '%s' (%.5f, %.5f) toll='%s'",
+                    title, wp[0], wp[1], lastTollName));
+            if (DuplexConfig.showToast()) {
+                showToast("Contournement " + zoneLabel + " activé");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to invoke DriveToNativeManager.p", t);
+        }
+    }
+
+    private static double[] fetchBRouterBypassWaypoint(double entryLat, double entryLon,
+                                                       double exitLat, double exitLon,
+                                                       List<Zone> zonesSnapshot) {
+        HttpURLConnection conn = null;
+        try {
+            StringBuilder nogos = new StringBuilder();
+            for (int i = 0; i < zonesSnapshot.size(); i++) {
+                Zone z = zonesSnapshot.get(i);
+                if (i > 0) nogos.append('|');
+                nogos.append(String.format(Locale.ROOT, "%.6f,%.6f,%.0f", z.lon, z.lat, z.nogoRadiusM));
+            }
+            String lonlats = String.format(Locale.ROOT, "%.6f,%.6f|%.6f,%.6f",
+                    entryLon, entryLat, exitLon, exitLat);
+            String urlStr = "https://brouter.de/brouter?lonlats="
+                    + URLEncoder.encode(lonlats, "UTF-8")
+                    + "&profile=car-fast&alternativeidx=0&format=geojson&nogos="
+                    + URLEncoder.encode(nogos.toString(), "UTF-8");
+
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(6000);
+            conn.setRequestProperty("User-Agent", "WazeAvoidDuplex/1.0");
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                Log.w(TAG, "BRouter HTTP " + code);
+                return null;
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+            }
+            JSONObject root = new JSONObject(sb.toString());
+            JSONArray features = root.optJSONArray("features");
+            if (features == null || features.length() == 0) return null;
+            JSONObject geom = features.getJSONObject(0).getJSONObject("geometry");
+            JSONArray coords = geom.getJSONArray("coordinates");
+            int m = coords.length();
+            if (m < 3) return null;
+
+            double[] rLat = new double[m];
+            double[] rLon = new double[m];
+            double[] cum = new double[m];
+            float[] distBuf = new float[1];
+            for (int i = 0; i < m; i++) {
+                JSONArray c = coords.getJSONArray(i);
+                rLon[i] = c.getDouble(0);
+                rLat[i] = c.getDouble(1);
+                if (i > 0) {
+                    Location.distanceBetween(rLat[i - 1], rLon[i - 1], rLat[i], rLon[i], distBuf);
+                    cum[i] = cum[i - 1] + distBuf[0];
+                }
+            }
+            double total = cum[m - 1];
+            if (total < 100.0) return null;
+
+            double bestLat = Double.NaN;
+            double bestLon = Double.NaN;
+            double bestClearance = -1.0;
+            for (int i = 0; i < m; i++) {
+                double frac = cum[i] / total;
+                if (frac < 0.35 || frac > 0.65) continue;
+                double clearance = minDistanceToZones(rLat[i], rLon[i], zonesSnapshot);
+                if (clearance > bestClearance) {
+                    bestClearance = clearance;
+                    bestLat = rLat[i];
+                    bestLon = rLon[i];
+                }
+            }
+            if (!validCoords(bestLat, bestLon)) {
+                int mid = m / 2;
+                return new double[]{rLat[mid], rLon[mid]};
+            }
+            return new double[]{bestLat, bestLon};
+        } catch (Throwable t) {
+            Log.w(TAG, "BRouter request failed: " + t.getMessage());
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static Hit detectHit(double[] lat, double[] lon, List<Zone> currentZones) {
+        int startIdx = -1;
+        int endIdx = -1;
+        Zone firstZone = null;
+        for (int i = 0; i < lat.length - 1; i++) {
+            for (Zone z : currentZones) {
+                double d = pointToSegmentMeters(z.lat, z.lon, lat[i], lon[i], lat[i + 1], lon[i + 1]);
+                if (d <= z.detectRadiusM) {
+                    if (startIdx == -1) {
+                        startIdx = i;
+                        firstZone = z;
+                    }
+                    endIdx = i + 1;
+                    break;
+                }
+            }
+        }
+        return firstZone == null ? null : new Hit(firstZone, startIdx, endIdx);
+    }
+
+    private static double[] computeSlice(double[] lat, double[] lon, int startIdx, int endIdx) {
+        float[] buf = new float[1];
+        int entry = startIdx;
+        double back = 0.0;
+        while (entry > 0 && back < LOCAL_SLICE_METERS) {
+            Location.distanceBetween(lat[entry - 1], lon[entry - 1], lat[entry], lon[entry], buf);
+            back += buf[0];
+            entry--;
+        }
+        int exit = endIdx;
+        double fwd = 0.0;
+        while (exit < lat.length - 1 && fwd < LOCAL_SLICE_METERS) {
+            Location.distanceBetween(lat[exit], lon[exit], lat[exit + 1], lon[exit + 1], buf);
+            fwd += buf[0];
+            exit++;
+        }
+        Location.distanceBetween(lat[entry], lon[entry], lat[exit], lon[exit], buf);
+        if (buf[0] < 1000.0) {
+            entry = 0;
+            exit = lat.length - 1;
+        }
+        return new double[]{lat[entry], lon[entry], lat[exit], lon[exit]};
+    }
+
+    private static double pointToSegmentMeters(double pLat, double pLon,
+                                               double aLat, double aLon,
+                                               double bLat, double bLon) {
+        double cosLat = Math.cos(Math.toRadians(pLat));
+        double metersPerLon = METERS_PER_DEG_LAT * cosLat;
+        double ax = (aLon - pLon) * metersPerLon;
+        double ay = (aLat - pLat) * METERS_PER_DEG_LAT;
+        double bx = (bLon - pLon) * metersPerLon;
+        double by = (bLat - pLat) * METERS_PER_DEG_LAT;
+        double abx = bx - ax;
+        double aby = by - ay;
+        double lenSq = abx * abx + aby * aby;
+        if (lenSq < 1e-6) {
+            return Math.hypot(ax, ay);
+        }
+        double t = -(ax * abx + ay * aby) / lenSq;
+        if (t < 0.0) t = 0.0;
+        else if (t > 1.0) t = 1.0;
+        double cx = ax + t * abx;
+        double cy = ay + t * aby;
+        return Math.hypot(cx, cy);
+    }
+
+    private static double minDistanceToZones(double lat, double lon, List<Zone> list) {
+        float[] buf = new float[1];
+        double min = Double.MAX_VALUE;
+        for (Zone z : list) {
+            Location.distanceBetween(lat, lon, z.lat, z.lon, buf);
+            if (buf[0] < min) min = buf[0];
+        }
+        return min;
+    }
+
+    private static boolean isTooCloseToAnyZone(double lat, double lon, List<Zone> list, double minMeters) {
+        return minDistanceToZones(lat, lon, list) < minMeters;
+    }
+
+    private static String currentDestinationKey() {
+        Object mgr = driveToManager;
+        Method dm = destMethod;
+        if (mgr == null || dm == null) return "";
+        try {
+            Object item = dm.invoke(mgr);
+            if (item == null) return "";
+            Method getLat = item.getClass().getMethod("getLatitudeInt");
+            Method getLon = item.getClass().getMethod("getLongitudeInt");
+            double lat = ((Number) getLat.invoke(item)).doubleValue() / 1e6;
+            double lon = ((Number) getLon.invoke(item)).doubleValue() / 1e6;
+            if (!validCoords(lat, lon)) return "";
+            return String.format(Locale.ROOT, "%.3f,%.3f", lat, lon);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static void showToast(String msg) {
+        Context ctx = appContext;
+        if (ctx == null) return;
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show();
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    private static boolean validCoords(double lat, double lon) {
+        return !Double.isNaN(lat) && !Double.isNaN(lon)
+                && !Double.isInfinite(lat) && !Double.isInfinite(lon)
+                && Math.abs(lat) <= 90.0 && Math.abs(lon) <= 180.0
+                && (lat != 0.0 || lon != 0.0);
+    }
+
+    private static List<Zone> parseZones(String spec) {
+        List<Zone> result = new ArrayList<>();
+        if (spec == null || spec.trim().isEmpty()) return result;
+        for (String entry : spec.split(";")) {
+            String trimmed = entry.trim();
+            if (trimmed.isEmpty()) continue;
+            int colon = trimmed.indexOf(':');
+            if (colon <= 0) continue;
+            String name = trimmed.substring(0, colon).trim();
+            String[] nums = trimmed.substring(colon + 1).split(",");
+            if (nums.length < 4) continue;
+            try {
+                double lat = Double.parseDouble(nums[0].trim());
+                double lon = Double.parseDouble(nums[1].trim());
+                double detectR = Double.parseDouble(nums[2].trim());
+                double nogoR = Double.parseDouble(nums[3].trim());
+                if (validCoords(lat, lon) && detectR > 0 && nogoR > 0) {
+                    result.add(new Zone(name, lat, lon, detectR, nogoR));
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return result;
+    }
+}

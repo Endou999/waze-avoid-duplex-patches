@@ -1,0 +1,12 @@
+[versions]
+morphe-patcher = "2.9.0"
+#noinspection GradleDependency
+smali = "a68ae1212f"
+agp = "9.1.0"
+
+[libraries]
+#noinspection UnusedVersionCatalogEntry
+morphe-patcher = { module = "io.github.morpheapp:morphe-patcher", version.ref = "morphe-patcher" }
+
+[plugins]
+android-library = { id = "com.android.library", version.ref = "agp" }

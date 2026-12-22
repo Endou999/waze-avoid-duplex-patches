@@ -1,0 +1,56 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    name: Build & Release
+    permissions:
+      contents: write
+      packages: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build patches
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew buildAndroid --no-daemon
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: patches-bundle
+          path: patches/build/libs/patches-*.mpp
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: patches/build/libs/patches-*.mpp
+          body: |
+            Morphe patch bundle for Waze (`com.waze`) — **Avoid Duplex A86**.
+
+            - Detects any active route passing through the Duplex A86 underground tubes (Sud & Nord) using Waze's native `PolylineGeometry` JNI callback.
+            - Silently injects a bypass waypoint computed via BRouter (`profile=car-fast` with `nogos` on the tunnel tubes) while keeping `avoidTolls = false` so all other toll highways (A10, A11, A13, A14, A6...) remain enabled.
+            - Compatible with `Forsigh/waze-patches` as a second repository in AutoMorph / Morphe Manager.
